@@ -1,0 +1,385 @@
+---
+title: 'Crabs: Bayesian Regression in Stan'
+author: "Ben Smith"
+output:
+  html_document:
+    toc: true
+    number_sections: true
+    theme: yeti
+  pdf_document:
+    toc: true
+    toc_depth: '2'
+  github_document:
+    toc: true
+    toc_depth: 2
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE, message = FALSE, warning = FALSE,
+  fig.path = "figs/", fig.width = 6, fig.height = 4, dpi = 150)
+```
+
+```{r}
+library(dplyr); library(ggplot2); library(rstan)
+rstan_options(auto_write = TRUE)
+options(mc.cores = parallel::detectCores())
+set.seed(20981)
+```
+
+```{r, message = FALSE}
+library(tidyverse)
+library(rstan)
+library(shinystan)
+library(bayesplot)
+library(MASS)
+library(ggplot2)
+```
+
+##Introduction 
+
+The following analysis will be performed on a data set in the MASS package containing the morpholigical measurements of Leptograpus Crabs (crabs package). The data frame consists of 200 rows and 8 columns measuring 5 morpholigical features in both sexes of crabs collected in Australia. Variables include sex, frontal lobe size, rear width, carapace length, carapace width, and body depth. I chose to explore how the size of certain morphological features are correlated with other morphological features. I explored the fit of a linear regression model to see if the change in one feature can explain the change in another feature. The exploratory data analysis section below shows the process of how I decided to choose which variables to proceed with.
+
+## Exploratory Data Analysis
+
+Table 1 shows that the Morphological Measurements of Leptograpsus Crabs consists of 8 columns: species (SP), sex, index, frontal lobe size (FL), rear width (RW), carapace length (CL), carapace width (CW), and body depth (BD). All measurements were made in millimeters and each entry (row) corresponds to a singular crab. 
+
+```{r}
+library(knitr)
+kable(head(crabs), caption = "Table 1: Data Structure for Crabs Dataset")
+```
+Table 2 is checking the last six rows of the data set to check for easily identifiable inconsistencies in the data such as entry errors or unexpected values. Additionally we can check for any organizational structure, extreme values, obvious patterns. 
+
+```{r}
+kable(tail(crabs), caption =  "Table 2: Last six rows of Crabs Dataset")
+```
+We can see that the last 6 rows are reflective of the first 6 rows which is good indicator that our data was organized and entered cleanly. For example we don't see that certain categories just randomly end by the end of the data set or organizational scheme doesn't shift mid data. We also don't see and N/As or obviously incorrect values in a dataset that appears to be ordered from small to large (frontal lobe starts at 8.1 and ascends throughout the index to 23.1).
+
+```{r}
+#species and sex count
+cat_summary <- crabs %>%
+  count(sp, sex) %>%
+  group_by(sp) %>%
+  mutate(percent = n / sum(n) * 1) %>%
+  ungroup()
+num_vars <- c("FL","RW", "CL", "CW", "BD" )
+num_summary <- crabs %>%
+  summarise(across(all_of(num_vars), list(mean = mean, sd = sd, min = min, max = max), .names = "{.col}_{.fn}")) %>%
+  pivot_longer(everything(), names_to = c("Variable", "Stat"), names_sep = "_", values_to = "Value") %>%
+  mutate(Variable = factor(Variable, levels = num_vars), Value = round(Value, 2)) %>%
+  pivot_wider(names_from = Stat, values_from = Value) %>%
+  arrange(Variable)
+  
+kable(num_summary, caption = "Table 3 Summary Statistics for numerical variables")
+kable(cat_summary, caption = "Table 4: Distribution of Crabs by Species and Sex")
+ 
+```
+Tables 3 and 4 above give a brief summary of the numerical and categorical variables. It is important to note that our sample population of crabs is equivalent between categories, meaning there are the same number of male and female crabs as well as the same amount of blue and orange crabs. Numerically, we can see that in the carpace length and the carapace width we have much higher standard deviation as compared to the rest of the variables suggesting greater diversity in this morphological variable. CL and CW have the largest spread from min to max and the largest means, this is expected as these measurements being the primary indicators of overall body size. While CL and CW are the dominant variables in size variation, FL, RW and BD may capture some finer grain morphology differenes. The span of FL (7.2-23.1mm) could indicate substantial differences in head shape across the sample. 
+
+```{r fig-eda-boxplot-color, fig.cap="Fig. 1 Body Depth vs. color"}
+ggplot(crabs, aes(x = sp, y = BD, fill = sp)) + geom_boxplot(position = position_dodge(0.8), alpha = 0.7) + labs(title = "Figure 1: Body Depth Against Color in Leptograpsus Variegatus", x = "Species", y = "Body Depth") + scale_fill_manual(values = c("B" = "Steelblue", "O" = "Orange")) + 
+  theme(
+    plot.title = element_text(hjust = .5, face = "bold", size = 12),
+    axis.title = element_text(face = "bold"),
+    legend.position = "right"
+  )
+```
+
+```{r fig-eda-boxplot-sex, fig.cap="Fig. 2 Body Depth vs. Sex"}
+ggplot(crabs, aes(x = sex, y = BD, fill = sp)) + geom_boxplot(position = position_dodge(0.8), alpha = 0.7) + labs(title = "Figure 2: Body Depth Against Sex in Leptograpsus Variegatus", x = "Sex", y = "Body Depth") + scale_fill_manual(values = c("B" = "Steelblue", "O" = "Orange")) + 
+  theme(
+    plot.title = element_text(hjust = .75, face = "bold", size = 12),
+    axis.title = element_text(face = "bold"),
+    legend.position = "right"
+  )
+```
+Figure 1 and 2 show us that there is indeed a difference in body depth between species but interestingly enough the difference in body depth between sex is much more subtle as compared to the difference bewteen species. 
+
+```{r fig-eda-scatter, fig.cap="Fig. 3 Body Depth vs. Rear Width"}
+ggplot(data = crabs, aes(BD, RW, color = sp)) + geom_point(alpha = 0.7, size = 2) + scale_color_manual(values = c('blue', 'orange')) + labs(title = "Fig. 3 Body Depth vs Rear Width", x= "Body Depth (mm)", y = "Rear Width (mm)") +  theme(plot.title = element_text(hjust = 0.5, face = "bold"),axis.title = element_text(face = "bold"), panel.grid.minor = element_blank())
+```
+The scatter plot above suggests that Body Depth and Rear width can be explained linearly. Adding species into the plot by color reveals the slight difference we identified in the boxplot. At lower values of BD and RW the blue species seems to be slightly greater than the orange species however, it is possible that there is just simply is a lack of data for smaller crabs in the orange species, and as the trend continues the difference seems to lessen slightly. Towards the higher end of BD and RW we see that we have more points for the orange species while in the middle the difference is somewhat homogenous for both species with blue perhaps slightly higher in the middle of the data. The lack of data for blue crabs in the higher range (roughly 18 and greater) may indicate that the orange species is just naturally larger and and the blue species is naturally a bit smaller (there are more data points for the blue in the low range) or it could be that in collecting the crabs the researchers failed to get enough large blue crabs and enough small orange crabs. Despite slight heteroskedasticity, it looks as if this could be described by a linear model.
+
+##Data Manipulation and Choosing Priors 
+
+The data will require some slight manipulation, mainly the data should be mean centered. Without centering the intercept instead of corresponding to the expected rear width for a crab with average body depth it would instead represent the expected rear width when body depth = 0, which does not make sense biologically. Put more concisely, the zero point does not have a meaningful interpretation in this context.
+
+```{r}
+BD_mc <- crabs$BD - mean(crabs$BD) ## mean centering data
+Nc <- NROW(crabs)
+xc <- BD_mc
+yc <- crabs$RW
+stan_data_crabs <- list(N = Nc, x = xc, y = yc) ## storing mean centered and real data for later use in posterior
+```
+
+```{r}
+##optimizing STAN
+rstan_options(auto_write = TRUE)
+options(mc.cores = parallel::detectCores())
+```
+
+## Choosing the Prior
+
+The below STAN code sets up our priors. Alpha is set up using independent data with a wide SD  . This allows STAN to sample parameter values from the prior distribution. By generating a simulated values of y_rep we can perform a prior predictive check to see if the priors imply a reasonable range of outcomes. 
+
+```{stan, output.var = "crab_prior", cache = TRUE}
+data {
+  int<lower=1> N;
+  vector[N] x;                   // centered BD (mm)
+  #vector<lower=0>[N] y;          // RW (mm) y removed for standard prior predictive methods
+}
+parameters {
+  real alpha;                    // intercept: RW at avg BD
+  real beta;                     // slope: ΔRW per 1 mm BD
+  real<lower=0> sigma;           // residual SD (mm)
+}
+model {
+  // Weakly-informative, scale-aware priors
+  alpha ~ normal(12.5, 10);   // near mean RW, very wide
+  beta  ~ normal(0, 2);                  // loosen to 5 if you want
+  sigma ~ cauchy(0, 2.5);                // or: sigma ~ exponential(1 / sd(y))
+
+  // Likelihood
+ // y ~ normal(alpha + beta * x, sigma); // Mute the likelihood to just sample from priors
+}
+generated quantities {
+  vector[N] mu = alpha + beta * x;
+  vector[N] y_rep;
+  for (n in 1:N) y_rep[n] = normal_rng(mu[n], sigma);
+}
+
+```
+
+## Sampling from Priors
+
+```{r}
+stan_data_prior <- list(N = nrow(crabs), x = crabs$BD - mean(crabs$BD))
+set.seed(20981)
+BD_RW_prior <- rstan::sampling(crab_prior, data = stan_data_prior, refresh = 0)
+```
+
+## Prior Predictive Check
+
+```{r}
+sum_tbl <- as.data.frame(summary(BD_RW_prior, pars = c("alpha","beta","sigma"))$summary)
+kable(round(sum_tbl[, c("mean","sd","2.5%","50%","97.5%")], 3),
+      caption = "Table 5: Prior summaries for α, β, σ")
+```
+
+
+
+
+```{r fig-mcmc-prior-pair, fig.cap="Fig. 4 Prior pairs plot α, β, and σ"}
+prior <- as.array(BD_RW_prior)
+bayesplot::mcmc_pairs(prior, pars = c("alpha", "beta", "sigma"), off_diag_args = list(size = 1, alpha = 0.5), grid_args = list(top = "Fig. 4 Prior Pairs Plot"))
+```
+
+```{r fig-mcmc-prior-ci, fig.cap="Fig. 5 Prior means & credible intervals plot"}
+prior <- as.array(BD_RW_prior)
+bayesplot::mcmc_intervals(prior, pars = c("alpha", "beta", "sigma"), prob = 0.8, prob_outer = 0.95, point_est = "mean") + ggtitle(" Fig. 5: Prior Means and Credible Intervals for α, β, and σ") +
+  xlab("Parameter Estimate")
+
+```
+
+
+
+
+```{R fig-mcmc-prior-dens, fig.cap="Fig. 6 Prior prediction density plot"}
+bayesplot::mcmc_dens(prior, pars = c("alpha", "beta", "sigma")) + labs(title = "Fig. 6: Density Plot for Prior Prediction Model")
+
+```
+
+```{r fig-mcmc-prior-ppc, fig.cap="Fig. 7 Prior predictive draws plot"}
+yrep_prior <- rstan::extract(BD_RW_prior, "y_rep")$y_rep
+bayesplot::ppc_dens_overlay(y = crabs$RW, yrep = yrep_prior[1:100, ]) +labs(title = "Fig. 7: Prior Predictive Draws overlayed against Observed Data ")
+```
+
+# Prior Interpretation
+
+Table 5 shows the summary statistics for our prior predictive model, we can see that we are using a weakly informative model, the mean of 12.4 is close to our chosen 12.5 with a wide degree of uncertainty (-7 to 32), our weakly informative model allows RW at mean BD to range practically anywhere in that uncertainty span, you can see this in fig. 4 where the uncertainty is reflected in the wide spread. Our slope is also intentionally broad this model states that per mm of BD the RW could go up or down by +/- ~3.8. We can see in fig. 5 & 6 that our slope is unimodal and symmetrical and shows that our prior has no strong directional assumptions. 
+
+Of important note are the values of sigma (error), the mean looks huge and the standard deviation is quite outlandish at 499 with an interval ranging up to 65. This is do to the use of the half Cauchy model which is very heavy tailed which inflates the mean. This can be further seen in figs. 4-6, especically noticeable in the pairs and density plots where the tails drive the scale to much higher numbers causing the condensed almost line like appearance of sigma in the graphs. Importantly most of the mass is clustered near small values and our median looks much better at ~2.5, so while the sigma prior looks very right skewed it is still acceptable. While we think the variance is likely small this prior doesn't rule out the possibility of extreme variability. 
+
+Fig. 7 shows that the prior predictive curves are much more spread out than the observed data, we can check our posterior predictive against this later and hope we see it will look much closer to the observed data. 
+
+## Posterior Inference
+
+```{stan, output.var = "Posterior_Inference", cache = TRUE}
+data {
+  int<lower=1> N;
+  vector[N] x;                   // centered BD (mm)
+  vector<lower=0>[N] y;          // RW (mm)
+}
+parameters {
+  real alpha;                    // intercept: RW at avg BD
+  real beta;                     // slope: ΔRW per 1 mm BD
+  real<lower=0> sigma;           // residual SD (mm)
+}
+model {
+  // Weakly-informative, scale-aware priors
+  alpha ~ normal(12.5, 10);   // near mean RW, very wide
+  beta  ~ normal(0, 2);                  // loosen to 5 if you want
+  sigma ~ cauchy(0, 2.5);                // or: sigma ~ exponential(1 / sd(y))
+
+  // Likelihood
+  y ~ normal(alpha + beta * x, sigma);
+}
+generated quantities {
+  vector[N] mu = alpha + beta * x;
+  vector[N] y_rep;
+  for (n in 1:N) y_rep[n] = normal_rng(mu[n], sigma);
+}
+
+```
+
+```{r}
+rstan_options(auto_write = TRUE)
+options(mc.cores = parallel::detectCores())
+stan_data_post <- list(N = nrow(crabs), x = BD_mc, y = crabs$RW)
+set.seed(20981)
+Posterior_fit <- sampling(Posterior_Inference, data = stan_data_post, refresh = 0)
+```
+
+##Diagnosing The Model *(Posterior Diagnostics)
+
+```{r fig-mcmc-post-ac, fig.cap="Fig. 8 Autocorrelation plot α, β, and σ"}
+library(bayesplot)
+posterior <- rstan::extract(Posterior_fit, pars = c("alpha", "beta", "sigma"), permuted = FALSE)
+bayesplot::mcmc_acf(posterior, pars = c("alpha","beta","sigma")) + labs(title = "Fig. 8 MCMC Autocorrelation Plot")
+
+```
+
+```{r fig-mcmc-trace-post, fig.cap="Fig. 9 Posterior trace plot α, β, and σ"}
+bayesplot::mcmc_trace(posterior, pars = c("alpha", "beta", "sigma")) + labs(title = "Fig 9: MCMC Trace Plot")
+```
+
+The autocorrelation plot (fig. 4) drops off quickly and does not show a worrying amount of correlation with delay within the parameters. The trace plot (fig. 5) looks homogeneous for all parameters indicating a good model.
+
+##Summarizing The Model
+
+```{r}
+#print(BD_RW, pars = c("alpha", "beta", "sigma"))
+sum_tbl <- as.data.frame(summary(Posterior_fit, pars = c("alpha","beta","sigma"))$summary)
+kable(round(sum_tbl[, c("mean","sd","2.5%","50%","97.5%")], 3),
+      caption = "Table 6: Posterior summaries for α, β, σ")
+```
+Table 5 summarizes the model statistics, we can see the intercept mean is ~12.7 which is the crab rear width when body depth is at its mean (model uses mean centered data) and the narrow 95% credible intervals indicates a strong positive relationship between body depth and rear width in the crab data. Alpha's interval of 12.57 to 12.91 and betas interval of 0.62 to 0.72 are both quite narrow lending credibility that the model has a high degree of precision. The slope (beta) can be interpreted as for each additional 1mm increase in body depth, rear width increase on average by ~ 0.67 mm. There is a moderate degree of variability around the regression line (sigma = 1.18), with our RW varying about 1.2 mm on average (1.07 to 1.31 interval average). R_hat = 1.00 for every parameter confirming that model chains converged successfully and sample sizes were sufficiently large (<3700) enough for reliable estimation. 
+
+##Visualizing the Model
+
+```{r fig-mcmc-pairs-post, fig.cap="Fig. 10 Posterior pairs plot α, β, and σ"}
+posterior <- as.array(Posterior_fit)
+bayesplot::mcmc_pairs(posterior, pars = c("alpha", "beta", "sigma"), off_diag_args = list(size = 1, alpha = 0.5), grid_args = list(top = "Fig. 10 Posterior Pairs Plot"))
+```
+
+
+
+
+```{r fig-mcmc-dens-post, fig.cap="Fig. 11 Posterior Density plot α, β, and σ"}
+bayesplot::mcmc_dens(posterior, pars = c("alpha", "beta", "sigma")) + labs(title = "Fig. 11 Posterior Density Plot")
+```
+
+
+```{r}
+p_alpha <- mcmc_intervals(posterior, pars = "alpha", prob=.8, prob_outer=.95) + ggtitle("α")
+p_beta  <- mcmc_intervals(posterior, pars = "beta",  prob=.8, prob_outer=.95) + ggtitle("β") + geom_vline(xintercept=0, linetype=2)
+p_sigma <- mcmc_intervals(posterior, pars = "sigma", prob=.8, prob_outer=.95) + ggtitle("σ")
+
+```
+
+```{r fig-coeff_int_post, fig.cap="Fig. 12 Coefficient Interval Plots"}
+p_alpha
+p_beta
+p_sigma
+```
+
+Figs. 10-12 are posterior visualizations to help further assess the robustness of the model. The pairs plot (fig. 10) shows the relationship between parameters and posterior distributions, there is little correlation in the scatter plots between alpha, beta, and sigma, the scatter plot shapes are roughly elliptical and the parameters aren't locked into lines or funnel shapes all of this suggesting well identified parameters. The model is unimodal and has symmetric posterior distributions with narrow credible intervals as shown by the density plots (fig. 11), this is a sign of precise estimation. Figure 12 is a visual representation of the posterior means that we saw in Table 6, as discussed earlier our intervals are narrow, so narrow that they are hardly discernible unless plotted individually to preserve the scale. Now that we have sampled from the observed data we can see that our slope (beta) is well above 0 whereas in our priors there was uncertainty in the model and thus the potential of negative values but the slope here indicates a positive relationship between BD & RW. The narrow sigma interval tells us the residuals tightly spread around the regression line. 
+
+
+## Posterior Predictive Check 
+
+Our posterior diagnostics are encouraging (convergence, Rhats = 1, n_eff sufficiently large etc.) and now it is time to check if the model does a good job of capturing the data. To validate the model we do a posterior predictive check to check simulated data against actual observed data to see where our model excels or falls short. 
+
+```{r}
+library(bayesplot)
+posterior_draws <- rstan::extract(Posterior_fit)
+y_obs <- stan_data_post$y #observed RW
+yrep <- posterior_draws$y_rep # posterior draws x N matrix
+
+```
+
+```{r fig-hist_pp, fig.cap= "Fig. 13 Posterior Predictive Histogram Observed vs. Simulated"}
+ppc_hist(y_obs, yrep[1:11, , drop = FALSE], binwidth = 1.5) + labs(title = "Fig. 13 Posterior Predictive Histogram Observed vs. Simulated", x = "Rear Width (mm)", y = "Frequency")
+```
+
+Fig. 13 shows the first 11 models (light blue) compared to our observed data (dark blue). We can see that the simulated data seems to model our observed data well, they are all centered similarly enough and likewise have similar spread. 
+
+```{r fig-dens_pp, fig.cap= "Fig. 14 PPC Density overlay simulated data vs. observed"}
+ppc_dens_overlay(y = y_obs, yrep = yrep[1:100, , drop = FALSE]) + labs(title = "Fig. 14 Posterior Predictive overlay of observed and simulated data", x = "Rear Width (mm)", y = "Density")
+```
+
+Our simulated curves shown in Fig 14 cover the observed data (Dark blue), they are not shifted or multi-modal, or skewed right or left which would indicate poor model fit. 
+
+```{r fig-ppc-boxplot, fig.cap= "Fig. 15 PPC boxplot Observed vs. Simulated"}
+ppc_boxplot(y_obs, yrep[1:11, , drop = FALSE]) + labs(title = "Fig. 15 PPC Boxplot Observed vs. Simulated", x = "Replicate", y = "Rear Width (mm)")
+```
+
+Like the figures before it, this boxplot shows that the observed boxplot (dark blue) falls nicely within the variation of the simulated datasets (light blue), the median and interquartile ranges are consistent enough to suggest the model depicts the overall distribution of spread and central tendency. 
+
+```{r}
+ppc_stat(y_obs, yrep, stat = "mean") + ggtitle("Fig. 16 PPC: Means") 
+ppc_stat(y_obs, yrep, stat = "sd")   + ggtitle("Fig. 17 PPC: SDs") 
+ppc_stat(y_obs, yrep, stat = function(z) quantile(z, .9)) +
+  ggtitle("Fig. 18 PPC: 90th Percentile") + labs(x = "Simulated 90th Percentile RW (mm)")
+
+```
+
+The above ppc_stat function is generating simple comparative summaries of the mean, SD, and tails. For each plot ideally the observed T(y) resides within the histogram and is not far in the tails. We can see a slight shift in the 90th percentile but it is still within a good range.
+
+```{r fig-ppc-stat-2d, fig.cap= "Mean vs. SD"}
+ppc_stat_2d(y_obs, yrep) + labs(title = "Fig. 19") + labs(title = "Mean vs SD", x = "Posterior Mean RW (mm)", y = "Posterior Standard Deviation RW (mm)")
+```
+
+The stat_2d scatter plot is nice because it allows us to see an overview of every simulation instead of just the first 10 or 20, shows that while the model was able to explore pretty well (the points far from center), the majority of of the simulated data is clustered around our observed mean and standard deviation. 
+
+```{r fig-ppc-scatter-avg, fig.cap= "Averaged Observed vs. Predicted Means"}
+ppc_scatter_avg(y_obs, yrep) + labs(title = "Fig. 20") + labs(title = "Average Observed vs. Predicted Means", x = "Posterior Predicted Mean RW", y = "Observed RW (mm)")
+```
+
+
+
+```{r fig-ppc-residuals, fig.cap= "Posterior Predictive Residuals vs BD"}
+y_rep_mean <- colMeans(yrep)
+resid <- y_obs - y_rep_mean
+ggplot(data.frame(x = stan_data_post$x, resid), aes(x, resid)) +
+  geom_hline(yintercept = 0, linetype = 2) +
+  geom_point(alpha = 0.5) +
+  geom_smooth(se = FALSE) +
+  labs(title = "Fig. 21 Posterior Predictive Residuals vs BD", x = "Body Depth (mm)", y = "PP Residuals")
+
+```
+
+While the residuals (observed - Predicted RW) are scattered somewhat evenly around 0, the smooth line does suggest a bit of nonlinearity (indicated by the slight U shape). It is slight but does suggest that a linear model may not be the best model to capture every nuance of the data, but the scatter plot in the EDA phase of this report did show some slight heteroscedasticity so this is not completely unexpected. 
+
+```{r fig-ppc-error-hist, fig.cap="PPC Predictive errors (y-yrep)"}
+library(rstantools)
+ppc_error_hist(y_obs, yrep[1:20, ], binwidth = 1) +
+  ggtitle("Fig. 22 PPC: Predictive Errors (y - y_rep)") + labs(x = "Prediction Error", y = "Frequency")
+
+```
+
+The error distribution does not show any heavy skew or large tails and from what is shown is centered near 0 and broadly speaking symmetrical. 
+
+## Model Interpretation 
+
+The above posterior predictive check lends confidence to the model fitting the crab data well. The visualizations show that the replicated data was accurate and matched the observed distributions. While the mean and the variance were accurately reproduced and prediction errors were centered around 0, the residual plot did show a slight model misfit that suggested a strictly linear assumption may not be the most accurate approach to capturing the structure of this data. Overall the diagnostics are robust enough to feel comfortable making inferences and predictions. 
+
+## Additional Model Check
+
+To further assess the accuracy of our Bayesian model we can run a normal linear model and compare the results.
+
+```{r}
+lm_fit <-lm(RW ~ BD, data = crabs)
+summary(lm_fit)
+```
+Because we didn't mean center for this linear model it is a bit funky (can't have a crab with BD of 0), but beyond that it actually serves as a good check. Our slope says for every 1mm increase in body depth RW increases by ~0.67 mm. This is almost exactly what the Bayesian model says. The residuals match our Bayesian Posterior mean and the R squared does indicate a good linear fit (79% of the variance in RW is explained by BD).
